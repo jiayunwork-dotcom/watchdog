@@ -142,7 +142,14 @@ class Inotify:
         ``True`` if subdirectories should be monitored; ``False`` otherwise.
     """
 
-    def __init__(self, path: bytes, *, recursive: bool = False, event_mask: int | None = None) -> None:
+    def __init__(
+        self,
+        path: bytes,
+        *,
+        recursive: bool = False,
+        event_mask: int | None = None,
+        report_queue_overflow: bool = False,
+    ) -> None:
         # The file descriptor associated with the inotify instance.
         inotify_fd = inotify_init()
         if inotify_fd == -1:
@@ -152,6 +159,9 @@ class Inotify:
         self._closed = False
         self._is_reading = True
         self._kill_r, self._kill_w = os.pipe()
+        # When set, IN_Q_OVERFLOW is reported as an event instead of being
+        # silently skipped, and it acts as a gap boundary for move pairing.
+        self._report_queue_overflow = report_queue_overflow
 
         # _check_inotify_fd will return true if we can read _inotify_fd without blocking
         if hasattr(select, "poll"):
@@ -333,6 +343,12 @@ class Inotify:
             event_list = []
             for wd, mask, cookie, name in Inotify._parse_event_buffer(event_buffer):
                 if wd == -1:
+                    if mask & InotifyConstants.IN_Q_OVERFLOW and self._report_queue_overflow:
+                        # The kernel dropped events.  This is a gap boundary: a
+                        # move whose two halves are on opposite sides of it must
+                        # not be paired, and no bookkeeping crosses it.
+                        self.clear_move_records()
+                        event_list.append(InotifyEvent(wd, mask, cookie, name, self._path))
                     continue
                 wd_path = self._path_for_wd[wd]
                 src_path = os.path.join(wd_path, name) if name else wd_path  # avoid trailing slash
@@ -562,6 +578,15 @@ class InotifyEvent:
     @property
     def is_ignored(self) -> bool:
         return self._mask & InotifyConstants.IN_IGNORED > 0
+
+    @property
+    def is_queue_overflow(self) -> bool:
+        """Whether the kernel reported that its event queue overflowed.
+
+        Such an event has a ``wd`` of ``-1`` and no path; it is a marker that
+        events were lost, not a file system event.
+        """
+        return self._mask & InotifyConstants.IN_Q_OVERFLOW > 0
 
     @property
     def is_directory(self) -> bool:

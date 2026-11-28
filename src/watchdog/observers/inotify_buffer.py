@@ -16,6 +16,21 @@ from watchdog.utils.delayed_queue import DelayedQueue
 logger = logging.getLogger(__name__)
 
 
+def _is_unmatched_moved_from(event: InotifyEvent | tuple[InotifyEvent, InotifyEvent]) -> bool:
+    return not isinstance(event, tuple) and event.is_moved_from and not event.is_move_self
+
+
+def _unmatched_moved_from(
+    events: list[InotifyEvent | tuple[InotifyEvent, InotifyEvent]],
+) -> list[InotifyEvent]:
+    result: list[InotifyEvent] = []
+    for event in events:
+        if _is_unmatched_moved_from(event):
+            assert isinstance(event, InotifyEvent)
+            result.append(event)
+    return result
+
+
 class InotifyBuffer(BaseThread):
     """A wrapper for `Inotify` that holds events for `delay` seconds. During
     this time, IN_MOVED_FROM and IN_MOVED_TO events are paired.
@@ -23,11 +38,24 @@ class InotifyBuffer(BaseThread):
 
     delay = 0.5
 
-    def __init__(self, path: bytes, *, recursive: bool = False, event_mask: int | None = None) -> None:
+    def __init__(
+        self,
+        path: bytes,
+        *,
+        recursive: bool = False,
+        event_mask: int | None = None,
+        report_queue_overflow: bool = False,
+    ) -> None:
         super().__init__()
         # XXX: Remove quotes after Python 3.9 drop
         self._queue = DelayedQueue["InotifyEvent | tuple[InotifyEvent, InotifyEvent]"](self.delay)
-        self._inotify = Inotify(path, recursive=recursive, event_mask=event_mask)
+        self._inotify = Inotify(
+            path,
+            recursive=recursive,
+            event_mask=event_mask,
+            report_queue_overflow=report_queue_overflow,
+        )
+        self._report_queue_overflow = report_queue_overflow
         self.start()
 
     def read_event(self) -> InotifyEvent | tuple[InotifyEvent, InotifyEvent] | None:
@@ -45,26 +73,64 @@ class InotifyBuffer(BaseThread):
         self.stop()
         self.join()
 
-    def _group_events(self, event_list: list[InotifyEvent]) -> list[InotifyEvent | tuple[InotifyEvent, InotifyEvent]]:
+    def _group_events(
+        self,
+        event_list: list[InotifyEvent],
+        sealed_moved_from: list[InotifyEvent] | None = None,
+    ) -> list[InotifyEvent | tuple[InotifyEvent, InotifyEvent]]:
         """Group any matching move events"""
         grouped: list[InotifyEvent | tuple[InotifyEvent, InotifyEvent]] = []
+        sealed_ids: set[int] = set()
         for inotify_event in event_list:
             logger.debug("in-event %s", inotify_event)
 
+            if inotify_event.is_queue_overflow:
+                # The kernel dropped events.  This is a gap boundary: a move
+                # whose two halves are on opposite sides of it must not be
+                # paired.  Release the unmatched IN_MOVED_FROM events read
+                # before the gap in this batch, and stop holding the ones still
+                # waiting in the delay queue for a partner: they are reported
+                # as deletions, and a "to" half arriving later is reported as a
+                # plain creation.
+                sealed = _unmatched_moved_from(grouped)
+                if sealed_moved_from is not None:
+                    sealed_moved_from.extend(sealed)
+                sealed_ids.update(id(event) for event in sealed)
+                grouped = [event for event in grouped if not _is_unmatched_moved_from(event)]
+                grouped.extend(sealed)
+                while True:
+                    pending_from = self._queue.remove(_is_unmatched_moved_from)
+                    if pending_from is None:
+                        break
+                    assert isinstance(pending_from, InotifyEvent)
+                    if sealed_moved_from is not None:
+                        sealed_moved_from.append(pending_from)
+                    sealed_ids.add(id(pending_from))
+                    grouped.append(pending_from)
+                grouped.append(inotify_event)
+                continue
+
             def matching_from_event(event: InotifyEvent | tuple[InotifyEvent, InotifyEvent]) -> bool:
-                return not isinstance(event, tuple) and event.is_moved_from and event.cookie == inotify_event.cookie
+                return (
+                    not isinstance(event, tuple)
+                    and _is_unmatched_moved_from(event)
+                    and id(event) not in sealed_ids
+                    and event.cookie == inotify_event.cookie
+                )
 
             if inotify_event.is_moved_to:
                 # Check if move_from is already in the buffer
                 for index, event in enumerate(grouped):
                     if matching_from_event(event):
-                        grouped[index] = (event, inotify_event)  # type: ignore[assignment]
+                        assert isinstance(event, InotifyEvent)
+                        grouped[index] = (event, inotify_event)
                         break
                 else:
                     # Check if move_from is in delayqueue already
                     from_event = self._queue.remove(matching_from_event)
                     if from_event is not None:
-                        grouped.append((from_event, inotify_event))  # type: ignore[arg-type]
+                        assert isinstance(from_event, InotifyEvent)
+                        grouped.append((from_event, inotify_event))
                     else:
                         logger.debug("could not find matching move_from event")
                         grouped.append(inotify_event)
@@ -80,7 +146,11 @@ class InotifyBuffer(BaseThread):
         deleted_self = False
         while self.should_keep_running() and not deleted_self:
             inotify_events = self._inotify.read_events()
-            grouped_events = self._group_events(inotify_events)
+            sealed_moved_from: list[InotifyEvent] = []
+            grouped_events = self._group_events(inotify_events, sealed_moved_from)
+            # Sealed IN_MOVED_FROM events are released without delay once their
+            # "to" counterpart arrived or can no longer be paired.
+            sealed = {id(event) for event in sealed_moved_from}
             for inotify_event in grouped_events:
                 if not isinstance(inotify_event, tuple) and inotify_event.is_ignored:
                     if inotify_event.src_path == self._inotify.path:
@@ -90,7 +160,11 @@ class InotifyBuffer(BaseThread):
                     continue
 
                 # Only add delay for unmatched move_from events
-                delay = not isinstance(inotify_event, tuple) and inotify_event.is_moved_from
+                delay = (
+                    not isinstance(inotify_event, tuple)
+                    and inotify_event.is_moved_from
+                    and id(inotify_event) not in sealed
+                )
                 self._queue.put(inotify_event, delay=delay)
 
                 if (

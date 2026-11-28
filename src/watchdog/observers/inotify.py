@@ -42,6 +42,38 @@
     This emitter implementation therefore automatically adds watches for
     sub-directories if running in recursive mode.
 
+.. ADMONITION:: About bounded subscriptions
+
+    By default the observer only reads events and never drops or flaws any of
+    them silently: the backlog is unbounded, exactly as before.
+
+    Passing ``max_pending_events`` to :class:`InotifyObserver` enables a
+    bounded mode where the application learns when a subscription can no
+    longer be trusted, for instance because events were lost::
+
+        from watchdog.events import FileSystemEventHandler, SubscriptionInvalidatedEvent
+        from watchdog.observers import inotify
+
+        class Handler(FileSystemEventHandler):
+            def on_subscription_invalidated(self, event):
+                # Events were lost: rescan the watched directory, then
+                # subscribe again.  The subscription is terminal.
+                watch = event.watch
+                observer.unschedule(watch)
+                rescan(watch.path)
+                observer.schedule(self, watch.path, recursive=watch.is_recursive)
+
+        observer = inotify.InotifyObserver(max_pending_events=10_000)
+        watch = observer.schedule(Handler(), "/etc", recursive=True)
+        observer.start()
+
+    The outcome of a subscription can also be queried at any time::
+
+        watch.subscription.state   # SubscriptionState.NORMAL / INVALIDATED / CANCELLED
+        watch.subscription.reason  # SubscriptionInvalidationReason, or None
+
+    See :class:`InotifyObserver` for the exact semantics.
+
 Some extremely useful articles and documentation:
 
 .. _inotify FAQ: http://inotify.aiken.cz/?section=inotify&page=faq&lang=en
@@ -72,12 +104,19 @@ from watchdog.events import (
     generate_sub_created_events,
     generate_sub_moved_events,
 )
-from watchdog.observers.api import DEFAULT_EMITTER_TIMEOUT, DEFAULT_OBSERVER_TIMEOUT, BaseObserver, EventEmitter
+from watchdog.observers.api import (
+    DEFAULT_EMITTER_TIMEOUT,
+    DEFAULT_OBSERVER_TIMEOUT,
+    BaseObserver,
+    EventEmitter,
+    EventQueue,
+)
 from watchdog.observers.inotify_buffer import InotifyBuffer
 from watchdog.observers.inotify_c import InotifyConstants
+from watchdog.observers.subscription import SubscriptionInvalidationReason
 
 if TYPE_CHECKING:
-    from watchdog.observers.api import EventQueue, ObservedWatch
+    from watchdog.observers.api import ObservedWatch
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +138,13 @@ class InotifyEmitter(EventEmitter):
         Collection of event types to emit, or None for no filtering (default).
     :type event_filter:
         Iterable[:class:`watchdog.events.FileSystemEvent`] | None
+    :param max_pending_events:
+        Maximum number of events that may wait for dispatch for this watch.
+        When ``None`` (default) the backlog is unbounded.  Otherwise the
+        subscription is invalidated as soon as the next event would exceed
+        the limit, instead of waiting for the consumer.
+    :type max_pending_events:
+        ``int`` | None
     """
 
     def __init__(
@@ -108,20 +154,60 @@ class InotifyEmitter(EventEmitter):
         *,
         timeout: float = DEFAULT_EMITTER_TIMEOUT,
         event_filter: list[type[FileSystemEvent]] | None = None,
+        max_pending_events: int | None = None,
     ) -> None:
-        super().__init__(event_queue, watch, timeout=timeout, event_filter=event_filter)
+        super().__init__(
+            event_queue,
+            watch,
+            timeout=timeout,
+            event_filter=event_filter,
+            max_pending_events=max_pending_events,
+        )
         self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._inotify: InotifyBuffer | None = None
+        self._subscription_invalidated = False
 
     def on_thread_start(self) -> None:
         path = os.fsencode(self.watch.path)
         event_mask = self.get_event_mask_from_filter()
-        self._inotify = InotifyBuffer(path, recursive=self.watch.is_recursive, event_mask=event_mask)
+        self._inotify = InotifyBuffer(
+            path,
+            recursive=self.watch.is_recursive,
+            event_mask=event_mask,
+            report_queue_overflow=self._max_pending_events is not None,
+        )
 
     def on_thread_stop(self) -> None:
-        if self._inotify:
-            self._inotify.close()
-            self._inotify = None
+        # Do not take self._lock here: the emitter thread may be blocked in
+        # read_event() while holding it.
+        with self._close_lock:
+            if self._inotify:
+                buffer, self._inotify = self._inotify, None
+                buffer.close()
+
+    def run(self) -> None:
+        while self.should_keep_running() and self.watch.subscription.is_normal:
+            self.queue_events(self.timeout)
+        self._finish_invalidated_subscription()
+
+    def _finish_invalidated_subscription(self) -> None:
+        """Notify an invalidation and release the inotify resources.
+
+        Ordinary events of the subscription that are still waiting for
+        dispatch are discarded; the event currently being dispatched is left
+        alone.
+        """
+        subscription = self.watch.subscription
+        if not subscription.is_invalidated:
+            return
+        if not self._subscription_invalidated:
+            self._subscription_invalidated = True
+            if isinstance(self._event_queue, EventQueue):
+                self._event_queue.discard_subscription(subscription, keep_notifications=True)
+            self.notify_subscription_invalidated()
+        if self._inotify is not None:
+            self.on_thread_stop()
 
     def queue_events(self, timeout: float, *, full_events: bool = False) -> None:
         # If "full_events" is true, then the method will report unmatched move events as separate events
@@ -135,6 +221,12 @@ class InotifyEmitter(EventEmitter):
                 return
             event = self._inotify.read_event()
             if event is None:
+                return
+
+            if not isinstance(event, tuple) and event.is_queue_overflow:
+                # The kernel dropped events: this subscription can no longer
+                # be trusted.  Stop reading and let run() report it.
+                self._invalidate(SubscriptionInvalidationReason.KERNEL_QUEUE_OVERFLOW)
                 return
 
             cls: type[FileSystemEvent]
@@ -245,8 +337,77 @@ class InotifyFullEmitter(InotifyEmitter):
 class InotifyObserver(BaseObserver):
     """Observer thread that schedules watching directories and dispatches
     calls to event handlers.
+
+    :param timeout:
+        Timeout value (in seconds) passed to emitters.
+    :type timeout:
+        ``float``
+    :param generate_full_events:
+        ``True`` to report unmatched move events as separate events, with an
+        empty source or destination path; ``False`` otherwise.
+    :type generate_full_events:
+        ``bool``
+    :param max_pending_events:
+        Optional maximum number of events that may wait to be dispatched for
+        a subscription.  Must be a positive integer, or ``None`` (default) for
+        an unbounded backlog.
+
+        When set, the backlog is bounded: events are still filtered and
+        consecutive duplicates are still merged, then the number of events
+        waiting for dispatch is compared with the limit.  The event currently
+        being dispatched does not count.  If the next event does not fit, the
+        subscription of the watch is invalidated immediately instead of
+        waiting for the consumer; events already queued for that subscription
+        are discarded, while the one being dispatched may complete.  A kernel
+        inotify queue overflow also invalidates the subscription.
+
+        The invalidation is reported once, through a
+        :class:`watchdog.events.SubscriptionInvalidatedEvent` delivered to the
+        handlers of the watch, regardless of the watch ``event_filter`` and of
+        the backlog limit.  The state of the subscription can also be queried
+        with :attr:`watchdog.observers.api.ObservedWatch.subscription`.
+
+        Applications should rescan the watched directory and
+        :meth:`~watchdog.observers.api.BaseObserver.schedule` a new
+        subscription for it.  A rescheduled subscription starts normal and
+        does not receive the late events or notifications of the previous one.
+        Other subscriptions are unaffected.
+    :type max_pending_events:
+        ``int`` | None
     """
 
-    def __init__(self, *, timeout: float = DEFAULT_OBSERVER_TIMEOUT, generate_full_events: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = DEFAULT_OBSERVER_TIMEOUT,
+        generate_full_events: bool = False,
+        max_pending_events: int | None = None,
+    ) -> None:
+        if max_pending_events is not None and (
+            isinstance(max_pending_events, bool)
+            or not isinstance(max_pending_events, int)
+            or max_pending_events <= 0
+        ):
+            error = f"max_pending_events must be a positive integer or None, not {max_pending_events!r}"
+            raise ValueError(error)
         cls = InotifyFullEmitter if generate_full_events else InotifyEmitter
         super().__init__(cls, timeout=timeout)
+        self._max_pending_events = max_pending_events
+
+    @property
+    def max_pending_events(self) -> int | None:
+        """The configured backlog limit, or ``None`` when unbounded."""
+        return self._max_pending_events
+
+    def _create_emitter(
+        self,
+        watch: ObservedWatch,
+        event_filter: list[type[FileSystemEvent]] | None,
+    ) -> EventEmitter:
+        return self._emitter_class(
+            self.event_queue,
+            watch,
+            timeout=self.timeout,
+            event_filter=event_filter,
+            max_pending_events=self._max_pending_events,
+        )

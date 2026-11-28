@@ -4,11 +4,12 @@ import dataclasses
 import os
 import subprocess
 import sys
-from queue import Queue
-from typing import Protocol
+import threading
+import time
+from typing import Any, Protocol
 
-from watchdog.events import FileSystemEvent
-from watchdog.observers.api import EventEmitter, ObservedWatch
+from watchdog.events import FileSystemEvent, FileSystemEventHandler, SubscriptionInvalidatedEvent
+from watchdog.observers.api import EventEmitter, EventQueue, ObservedWatch
 from watchdog.utils import platform
 
 Emitter: type[EventEmitter]
@@ -22,6 +23,58 @@ elif platform.is_windows():
     from watchdog.observers.read_directory_changes import WindowsApiEmitter as Emitter
 elif platform.is_bsd():
     from watchdog.observers.kqueue import KqueueEmitter as Emitter
+
+
+class RecordingEventHandler(FileSystemEventHandler):
+    """Collect events received by an event handler, in dispatch order."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._events: list[FileSystemEvent] = []
+        self._condition = threading.Condition(self._lock)
+
+    @property
+    def events(self) -> list[FileSystemEvent]:
+        with self._lock:
+            return list(self._events)
+
+    def dispatch(self, event: FileSystemEvent) -> None:
+        with self._condition:
+            self._events.append(event)
+            self._condition.notify_all()
+        super().dispatch(event)
+
+    def wait_for(
+        self,
+        predicate: Any = None,
+        *,
+        count: int = 1,
+        timeout: float = 5,
+    ) -> FileSystemEvent:
+        """Wait until ``count`` events matching ``predicate`` were received.
+
+        :return: the last matching event.
+        """
+        if predicate is None:
+            def predicate(_event: FileSystemEvent) -> bool:
+                return True
+
+        with self._condition:
+            end = None if timeout is None else time.monotonic() + timeout
+            while True:
+                matching = [event for event in self._events if predicate(event)]
+                if len(matching) >= count:
+                    return matching[count - 1]
+                remaining = None if end is None else end - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    message = f"timed out waiting for {count} matching event(s); got {self._events!r}"
+                    raise AssertionError(message)
+                self._condition.wait(remaining)
+
+    def wait_for_invalidation(self, *, timeout: float = 5) -> SubscriptionInvalidatedEvent:
+        event = self.wait_for(lambda event: isinstance(event, SubscriptionInvalidatedEvent), timeout=timeout)
+        assert isinstance(event, SubscriptionInvalidatedEvent)
+        return event
 
 
 class P(Protocol):
@@ -42,17 +95,65 @@ class ExpectEvent(Protocol):
     def __call__(self, expected_event: FileSystemEvent, *, timeout: float = ...) -> None: ...
 
 
-TestEventQueue = Queue[tuple[FileSystemEvent, ObservedWatch]]
+class StartObserving(Protocol):
+    def __call__(
+        self,
+        *,
+        path: bytes | str | None = ...,
+        recursive: bool = ...,
+        max_pending_events: int | None = ...,
+    ) -> tuple[Any, ObservedWatch]: ...
+
+
+TestEventQueue = EventQueue
 
 
 @dataclasses.dataclass()
 class Helper:
     tmp: str
     emitters: list[EventEmitter] = dataclasses.field(default_factory=list)
-    event_queue: TestEventQueue = dataclasses.field(default_factory=Queue)
+    event_queue: TestEventQueue = dataclasses.field(
+        default_factory=lambda: EventQueue(merge_repeats=False)
+    )
+    observers: list[Any] = dataclasses.field(default_factory=list)
+    handlers: list[RecordingEventHandler] = dataclasses.field(default_factory=list)
 
     def joinpath(self, *args: str) -> str:
         return os.path.join(self.tmp, *args)
+
+    def new_observer(
+        self,
+        *,
+        max_pending_events: int | None = None,
+        generate_full_events: bool = False,
+    ) -> Any:
+        """Create an inotify observer and register it for cleanup."""
+        from watchdog.observers.inotify import InotifyObserver
+
+        observer = InotifyObserver(
+            max_pending_events=max_pending_events,
+            generate_full_events=generate_full_events,
+        )
+        self.observers.append(observer)
+        return observer
+
+    def new_handler(self) -> RecordingEventHandler:
+        handler = RecordingEventHandler()
+        self.handlers.append(handler)
+        return handler
+
+    def start_observing(
+        self,
+        *,
+        path: bytes | str | None = None,
+        recursive: bool = True,
+        max_pending_events: int | None = None,
+    ) -> tuple[Any, ObservedWatch]:
+        """Schedule ``path`` and start a new inotify observer."""
+        observer = self.new_observer(max_pending_events=max_pending_events)
+        watch = observer.schedule(self.new_handler(), self.tmp if path is None else path, recursive=recursive)
+        observer.start()
+        return observer, watch
 
     def start_watching(
         self,
@@ -89,6 +190,13 @@ class Helper:
         assert self.event_queue.get(timeout=timeout)[0] == expected_event
 
     def close(self) -> None:
+        for observer in self.observers:
+            observer.stop()
+        for observer in self.observers:
+            if observer.is_alive():
+                observer.join(5)
+        self.observers = []
+
         for emitter in self.emitters:
             emitter.stop()
 

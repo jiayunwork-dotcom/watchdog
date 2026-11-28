@@ -8,7 +8,7 @@ from functools import partial
 
 import pytest
 
-from .utils import ExpectEvent, Helper, P, StartWatching, TestEventQueue
+from .utils import ExpectEvent, Helper, P, StartObserving, StartWatching, TestEventQueue
 
 
 @pytest.fixture
@@ -73,6 +73,11 @@ def event_queue_fixture(helper: Helper) -> TestEventQueue:
 @pytest.fixture(name="start_watching")
 def start_watching_fixture(helper: Helper) -> StartWatching:
     return helper.start_watching
+
+
+@pytest.fixture(name="start_observing")
+def start_observing_fixture(helper: Helper) -> StartObserving:
+    return helper.start_observing
 
 
 @pytest.fixture(name="expect_event")

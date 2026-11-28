@@ -53,6 +53,24 @@ API Reference
 .. automodule:: watchdog.observers
 
 
+`watchdog.observers.subscription`
+=================================
+
+.. automodule:: watchdog.observers.subscription
+
+    .. autoclass:: SubscriptionState
+       :members:
+       :show-inheritance:
+
+    .. autoclass:: SubscriptionInvalidationReason
+       :members:
+       :show-inheritance:
+
+    .. autoclass:: Subscription
+       :members:
+       :show-inheritance:
+
+
 `watchdog.observers.polling`
 ============================
 

@@ -3,6 +3,21 @@
 Changelog
 ---------
 
+Unreleased
+~~~~~~~~~~
+
+- [inotify] Add an optional bounded subscription mode to ``InotifyObserver``
+  through the ``max_pending_events`` keyword argument. When enabled, a
+  subscription is invalidated as soon as an ordinary event does not fit in the
+  configured backlog, or when the kernel reports an inotify queue overflow.
+  The invalidation is delivered once as a ``SubscriptionInvalidatedEvent``
+  (``FileSystemEventHandler.on_subscription_invalidated()``) and can be queried
+  with ``ObservedWatch.subscription``, whose state is either normal,
+  invalidated or cancelled. Pending events of an invalidated or cancelled
+  subscription are discarded, and the underlying inotify reader no longer pairs
+  the two halves of a move across a gap. The historical unbounded behavior is
+  unchanged when the option is not set.
+
 6.0.0
 ~~~~~
 

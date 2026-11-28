@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 import pytest
 
@@ -22,6 +22,8 @@ from watchdog.events import DirCreatedEvent, DirDeletedEvent, DirModifiedEvent
 from watchdog.observers.inotify_c import Inotify, InotifyConstants, InotifyEvent
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from .utils import Helper, P, StartWatching, TestEventQueue
 
 logging.basicConfig(level=logging.DEBUG)
@@ -41,23 +43,32 @@ def struct_inotify(wd, mask, cookie=0, length=0, name=b""):
     return struct.pack(struct_format, wd, mask, cookie, length, name)
 
 
-def test_late_double_deletion(helper: Helper, p: P, event_queue: TestEventQueue, start_watching: StartWatching) -> None:
-    inotify_fd = type("FD", (object,), {})()
-    inotify_fd.last = 0
-    inotify_fd.wds = []
+class FakeInotifyFD:
+    """A fake inotify descriptor fed with raw events recorded by the test."""
 
-    const = InotifyConstants()
+    last = 0
 
-    # CREATE DELETE CREATE DELETE DELETE_SELF IGNORE DELETE_SELF IGNORE
-    inotify_fd.buf = (
-        struct_inotify(wd=1, mask=const.IN_CREATE | const.IN_ISDIR, length=16, name=b"subdir1")
-        + struct_inotify(wd=1, mask=const.IN_DELETE | const.IN_ISDIR, length=16, name=b"subdir1")
-    ) * 2 + (
-        struct_inotify(wd=2, mask=const.IN_DELETE_SELF)
-        + struct_inotify(wd=2, mask=const.IN_IGNORED)
-        + struct_inotify(wd=3, mask=const.IN_DELETE_SELF)
-        + struct_inotify(wd=3, mask=const.IN_IGNORED)
-    )
+    def __init__(self) -> None:
+        self.wds: list[int] = []
+        self.buf = b""
+
+    def feed(self, *events: bytes) -> None:
+        """Append raw ``inotify_event`` structures to the read buffer."""
+        self.buf += b"".join(events)
+
+
+@contextmanager
+def fake_inotify() -> Generator[FakeInotifyFD]:
+    """Patch the inotify API with a :class:`FakeInotifyFD`.
+
+    The yielded object can be fed with raw events while an observer reads
+    them, which makes it possible to reproduce kernel-level conditions such as
+    a queue overflow.
+    """
+    from watchdog.observers import inotify_c
+
+    FakeInotifyFD.last = 0
+    inotify_fd = FakeInotifyFD()
 
     select_bkp = select.select
 
@@ -102,19 +113,18 @@ def test_late_double_deletion(helper: Helper, p: P, event_queue: TestEventQueue,
         return inotify_fd
 
     def inotify_add_watch(fd, path, mask):
-        fd.last += 1
-        logger.debug("New wd = %d", fd.last)
-        fd.wds.append(fd.last)
-        return fd.last
+        FakeInotifyFD.last += 1
+        logger.debug("New wd = %d", FakeInotifyFD.last)
+        fd.wds.append(FakeInotifyFD.last)
+        return FakeInotifyFD.last
 
     def inotify_rm_watch(fd, wd):
         logger.debug("Removing wd = %d", wd)
-        fd.wds.remove(wd)
+        if wd in fd.wds:
+            fd.wds.remove(wd)
         return 0
 
     # Mocks the API!
-    from watchdog.observers import inotify_c
-
     mock1 = patch.object(os, "read", new=fakeread)
     mock2 = patch.object(os, "close", new=fakeclose)
     mock3 = patch.object(inotify_c, "inotify_init", new=inotify_init)
@@ -124,6 +134,26 @@ def test_late_double_deletion(helper: Helper, p: P, event_queue: TestEventQueue,
     mock7 = patch.object(select, "poll", new=Fakepoll)
 
     with mock1, mock2, mock3, mock4, mock5, mock6, mock7:
+        yield inotify_fd
+
+
+def test_late_double_deletion(helper: Helper, p: P, event_queue: TestEventQueue, start_watching: StartWatching) -> None:
+    const = InotifyConstants()
+
+    with fake_inotify() as inotify_fd:
+        # CREATE DELETE CREATE DELETE DELETE_SELF IGNORE DELETE_SELF IGNORE
+        inotify_fd.feed(
+            (
+                struct_inotify(wd=1, mask=const.IN_CREATE | const.IN_ISDIR, length=16, name=b"subdir1")
+                + struct_inotify(wd=1, mask=const.IN_DELETE | const.IN_ISDIR, length=16, name=b"subdir1")
+            )
+            * 2,
+            struct_inotify(wd=2, mask=const.IN_DELETE_SELF),
+            struct_inotify(wd=2, mask=const.IN_IGNORED),
+            struct_inotify(wd=3, mask=const.IN_DELETE_SELF),
+            struct_inotify(wd=3, mask=const.IN_IGNORED),
+        )
+
         start_watching(path=p(""))
         # Watchdog Events
         for evt_cls in [DirCreatedEvent, DirDeletedEvent] * 2:
@@ -135,9 +165,9 @@ def test_late_double_deletion(helper: Helper, p: P, event_queue: TestEventQueue,
             assert event.src_path == p("").rstrip(os.path.sep)
         helper.close()
 
-    assert inotify_fd.last == 3  # Number of directories
-    assert inotify_fd.buf == b""  # Didn't miss any event
-    assert inotify_fd.wds == [2, 3]  # Only 1 is removed explicitly
+        assert FakeInotifyFD.last == 3  # Number of directories
+        assert inotify_fd.buf == b""  # Didn't miss any event
+        assert inotify_fd.wds == [2, 3]  # Only 1 is removed explicitly
 
 
 @pytest.mark.parametrize(

@@ -58,6 +58,10 @@ Event Classes
    :members:
    :show-inheritance:
 
+.. autoclass:: SubscriptionInvalidatedEvent
+   :members:
+   :show-inheritance:
+
 
 Event Handler Classes
 ---------------------
@@ -92,6 +96,9 @@ from watchdog.utils.patterns import match_any_paths
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from watchdog.observers.api import ObservedWatch
+    from watchdog.observers.subscription import SubscriptionInvalidationReason
+
 EVENT_TYPE_MOVED = "moved"
 EVENT_TYPE_DELETED = "deleted"
 EVENT_TYPE_CREATED = "created"
@@ -99,6 +106,7 @@ EVENT_TYPE_MODIFIED = "modified"
 EVENT_TYPE_CLOSED = "closed"
 EVENT_TYPE_CLOSED_NO_WRITE = "closed_no_write"
 EVENT_TYPE_OPENED = "opened"
+EVENT_TYPE_SUBSCRIPTION_INVALIDATED = "subscription_invalidated"
 
 
 @dataclass(unsafe_hash=True)
@@ -202,6 +210,54 @@ class DirMovedEvent(FileSystemMovedEvent):
     is_directory = True
 
 
+class SubscriptionInvalidatedEvent(FileSystemEvent):
+    """Notification that a subscription can no longer be trusted.
+
+    This synthetic event is delivered to the handlers of the affected watch
+    when the observer invalidates its subscription, because events were lost.
+    It is not a file system event: no reliable conclusion can be drawn from
+    ``src_path``, which is the path of the watch that was invalidated.
+
+    Applications should rescan the watched directory and schedule a new
+    subscription for it.  The subscription identified by :attr:`watch` is
+    terminal: it will not emit any other event.
+
+    Only emitters supporting bounded subscriptions (currently the Linux
+    :class:`~watchdog.observers.inotify.InotifyObserver`, when enabled) send
+    this notification.  It is delivered regardless of the watch
+    ``event_filter``, and is never paired, merged or rate-limited with
+    ordinary events.
+    """
+
+    event_type = EVENT_TYPE_SUBSCRIPTION_INVALIDATED
+    is_directory = True
+
+    def __init__(
+        self,
+        src_path: bytes | str,
+        *,
+        reason: SubscriptionInvalidationReason | None = None,
+        watch: ObservedWatch | None = None,
+    ) -> None:
+        super().__init__(src_path)
+        self._reason = reason
+        self._watch = watch
+
+    @property
+    def reason(self) -> SubscriptionInvalidationReason | None:
+        """Why the subscription was invalidated.
+
+        This is the reason that was first observed for the subscription, and it
+        is the same value returned by the subscription when queried.
+        """
+        return self._reason
+
+    @property
+    def watch(self) -> ObservedWatch | None:
+        """The watch whose subscription was invalidated, if known."""
+        return self._watch
+
+
 class FileSystemEventHandler:
     """Base file system event handler that you can override methods from."""
 
@@ -286,6 +342,18 @@ class FileSystemEventHandler:
             Event representing file opening.
         :type event:
             :class:`FileOpenedEvent`
+        """
+
+    def on_subscription_invalidated(self, event: SubscriptionInvalidatedEvent) -> None:
+        """Called when a subscription can no longer be trusted.
+
+        Events of the subscription were lost, so the watched directory should
+        be rescanned and a new subscription scheduled for it.
+
+        :param event:
+            Notification carrying the subscription and the reason.
+        :type event:
+            :class:`SubscriptionInvalidatedEvent`
         """
 
 
