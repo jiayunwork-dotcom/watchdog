@@ -89,6 +89,90 @@ def test_move_internal_batch(p):
     inotify.close()
 
 
+def _read_paired_events(inotify, count):
+    paired = []
+    while len(paired) < count:
+        event = inotify.read_event()
+        if isinstance(event, tuple):
+            paired.append(event)
+    return paired
+
+
+@pytest.mark.timeout(10)
+def test_consecutive_directory_renames_keep_each_move_bookkeeping(p):
+    # A -> B -> C, with both renames done before the buffer catches up. The
+    # bookkeeping attached to each paired move must describe that move's own
+    # source and destination instead of both looking like they started at B.
+    mkdir(p("A", "sub"), parents=True)
+    mkdir(p("A", "sub", "deep"))
+    touch(p("A", "f1"))
+    touch(p("A", "sub", "f2"))
+    touch(p("A", "sub", "deep", "f3"))
+
+    inotify = InotifyBuffer(p("").encode(), recursive=True)
+
+    mv(p("A"), p("B"))
+    mv(p("B"), p("C"))
+
+    first_move, second_move = _read_paired_events(inotify, 2)
+    inotify.close()
+
+    assert first_move.moved_from.src_path == p("A").encode()
+    assert first_move.moved_to.src_path == p("B").encode()
+    assert second_move.moved_from.src_path == p("B").encode()
+    assert second_move.moved_to.src_path == p("C").encode()
+
+    first_descendants = dict(first_move.bookkeeping.descendants)
+    assert first_descendants == {
+        p("A", "sub").encode(): True,
+        p("A", "sub", "deep").encode(): True,
+        p("A", "f1").encode(): False,
+        p("A", "sub", "f2").encode(): False,
+        p("A", "sub", "deep", "f3").encode(): False,
+    }
+
+    second_descendants = dict(second_move.bookkeeping.descendants)
+    assert second_descendants == {
+        p("B", "sub").encode(): True,
+        p("B", "sub", "deep").encode(): True,
+        p("B", "f1").encode(): False,
+        p("B", "sub", "f2").encode(): False,
+        p("B", "sub", "deep", "f3").encode(): False,
+    }
+
+
+@pytest.mark.timeout(10)
+def test_consecutive_renames_account_for_intermediate_changes(p):
+    # Entries created between the two renames only follow the second one, and
+    # entries deleted in between are absent from the second move report.
+    mkdir(p("A", "sub"), parents=True)
+    touch(p("A", "f1"))
+    touch(p("A", "sub", "f2"))
+
+    inotify = InotifyBuffer(p("").encode(), recursive=True)
+
+    mv(p("A"), p("B"))
+    touch(p("B", "new_file"))
+    mkdir(p("B", "new_dir"))
+    rm(p("B", "f1"))
+    mv(p("B"), p("C"))
+
+    first_move, second_move = _read_paired_events(inotify, 2)
+    inotify.close()
+
+    first_paths = {path for path, _ in first_move.bookkeeping.descendants}
+    assert p("A", "f1").encode() in first_paths
+    assert p("A", "sub", "f2").encode() in first_paths
+
+    second_paths = {path for path, _ in second_move.bookkeeping.descendants}
+    assert second_paths == {
+        p("B", "sub").encode(),
+        p("B", "sub", "f2").encode(),
+        p("B", "new_file").encode(),
+        p("B", "new_dir").encode(),
+    }
+
+
 @pytest.mark.timeout(5)
 def test_delete_watched_directory(p):
     mkdir(p("dir"))

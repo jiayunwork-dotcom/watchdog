@@ -6,6 +6,15 @@ Changelog
 Unreleased
 ~~~~~~~~~~
 
+- [inotify] Fix the synthetic move events generated for a recursive directory
+  move when the directory is renamed again before the first events are read.
+  Each rename now keeps its own source and destination paths, and the
+  descendants that moved along with it are attributed to that exact move
+  instead of looking like they all started from the intermediate path. The
+  attribution is computed from the kernel event order, including entries that
+  existed when the watch started and entries created, modified or deleted
+  between two renames, and is unaffected by event filtering. Non-recursive
+  watches and one-sided moves keep their previous behavior.
 - [inotify] Add an optional bounded subscription mode to ``InotifyObserver``
   through the ``max_pending_events`` keyword argument. When enabled, a
   subscription is invalidated as soon as an ordinary event does not fit in the

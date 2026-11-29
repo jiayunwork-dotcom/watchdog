@@ -9,19 +9,47 @@ from __future__ import annotations
 
 import logging
 
-from watchdog.observers.inotify_c import Inotify, InotifyEvent
+from watchdog.observers.inotify_c import Inotify, InotifyEvent, MoveBookkeeping
 from watchdog.utils import BaseThread
 from watchdog.utils.delayed_queue import DelayedQueue
 
 logger = logging.getLogger(__name__)
 
 
-def _is_unmatched_moved_from(event: InotifyEvent | tuple[InotifyEvent, InotifyEvent]) -> bool:
+class InotifyMoveEvent(tuple):  # noqa: SLOT001
+    """A paired ``IN_MOVED_FROM``/``IN_MOVED_TO`` move.
+
+    Behaves exactly like the ``(moved_from, moved_to)`` tuple the buffer used
+    to emit, but additionally carries the bookkeeping computed for this exact
+    move: the descendants that moved along with a directory and their
+    directory/file nature. The emitter turns it into synthetic move events, so
+    the descendants stay attributed to this move even if the directory is
+    renamed again before the pair is delivered.
+    """
+
+    moved_from: InotifyEvent
+    moved_to: InotifyEvent
+    bookkeeping: MoveBookkeeping | None
+
+    def __new__(  # noqa: PYI034
+        cls,
+        moved_from: InotifyEvent,
+        moved_to: InotifyEvent,
+        bookkeeping: MoveBookkeeping | None = None,
+    ) -> InotifyMoveEvent:
+        instance = super().__new__(cls, (moved_from, moved_to))
+        instance.moved_from = moved_from
+        instance.moved_to = moved_to
+        instance.bookkeeping = bookkeeping
+        return instance
+
+
+def _is_unmatched_moved_from(event: InotifyEvent | InotifyMoveEvent) -> bool:
     return not isinstance(event, tuple) and event.is_moved_from and not event.is_move_self
 
 
 def _unmatched_moved_from(
-    events: list[InotifyEvent | tuple[InotifyEvent, InotifyEvent]],
+    events: list[InotifyEvent | InotifyMoveEvent],
 ) -> list[InotifyEvent]:
     result: list[InotifyEvent] = []
     for event in events:
@@ -48,7 +76,7 @@ class InotifyBuffer(BaseThread):
     ) -> None:
         super().__init__()
         # XXX: Remove quotes after Python 3.9 drop
-        self._queue = DelayedQueue["InotifyEvent | tuple[InotifyEvent, InotifyEvent]"](self.delay)
+        self._queue = DelayedQueue["InotifyEvent | InotifyMoveEvent"](self.delay)
         self._inotify = Inotify(
             path,
             recursive=recursive,
@@ -58,10 +86,9 @@ class InotifyBuffer(BaseThread):
         self._report_queue_overflow = report_queue_overflow
         self.start()
 
-    def read_event(self) -> InotifyEvent | tuple[InotifyEvent, InotifyEvent] | None:
-        """Returns a single event or a tuple of from/to events in case of a
-        paired move event. If this buffer has been closed, immediately return
-        None.
+    def read_event(self) -> InotifyEvent | InotifyMoveEvent | None:
+        """Returns a single event or a :class:`InotifyMoveEvent` for a paired
+        move event. If this buffer has been closed, immediately return None.
         """
         return self._queue.get()
 
@@ -77,9 +104,9 @@ class InotifyBuffer(BaseThread):
         self,
         event_list: list[InotifyEvent],
         sealed_moved_from: list[InotifyEvent] | None = None,
-    ) -> list[InotifyEvent | tuple[InotifyEvent, InotifyEvent]]:
+    ) -> list[InotifyEvent | InotifyMoveEvent]:
         """Group any matching move events"""
-        grouped: list[InotifyEvent | tuple[InotifyEvent, InotifyEvent]] = []
+        grouped: list[InotifyEvent | InotifyMoveEvent] = []
         sealed_ids: set[int] = set()
         for inotify_event in event_list:
             logger.debug("in-event %s", inotify_event)
@@ -110,7 +137,7 @@ class InotifyBuffer(BaseThread):
                 grouped.append(inotify_event)
                 continue
 
-            def matching_from_event(event: InotifyEvent | tuple[InotifyEvent, InotifyEvent]) -> bool:
+            def matching_from_event(event: InotifyEvent | InotifyMoveEvent) -> bool:
                 return (
                     not isinstance(event, tuple)
                     and _is_unmatched_moved_from(event)
@@ -119,18 +146,27 @@ class InotifyBuffer(BaseThread):
                 )
 
             if inotify_event.is_moved_to:
+                # The low-level inotify wrapper knows what this move carried,
+                # including when its two halves were read in different batches
+                # or the directory was renamed again in the meantime.
+                inotify = getattr(self, "_inotify", None)
+                bookkeeping = inotify.take_move_record(inotify_event) if inotify is not None else None
+
+                def pair(moved_from: InotifyEvent) -> InotifyMoveEvent:
+                    return InotifyMoveEvent(moved_from, inotify_event, bookkeeping)
+
                 # Check if move_from is already in the buffer
                 for index, event in enumerate(grouped):
                     if matching_from_event(event):
                         assert isinstance(event, InotifyEvent)
-                        grouped[index] = (event, inotify_event)
+                        grouped[index] = pair(event)
                         break
                 else:
                     # Check if move_from is in delayqueue already
                     from_event = self._queue.remove(matching_from_event)
                     if from_event is not None:
                         assert isinstance(from_event, InotifyEvent)
-                        grouped.append((from_event, inotify_event))
+                        grouped.append(pair(from_event))
                     else:
                         logger.debug("could not find matching move_from event")
                         grouped.append(inotify_event)
@@ -141,7 +177,7 @@ class InotifyBuffer(BaseThread):
     def run(self) -> None:
         """Read event from `inotify` and add them to `queue`. When reading a
         IN_MOVE_TO event, remove the previous added matching IN_MOVE_FROM event
-        and add them back to the queue as a tuple.
+        and add them back to the queue as a paired :class:`InotifyMoveEvent`.
         """
         deleted_self = False
         while self.should_keep_running() and not deleted_self:

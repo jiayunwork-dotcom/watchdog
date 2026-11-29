@@ -127,6 +127,13 @@ class FileSystemEvent:
     True if event was synthesized; False otherwise.
     These are events that weren't actually broadcast by the OS, but
     are presumed to have happened based on other, actual events.
+
+    When a directory is moved inside a recursively watched tree, one move
+    event is emitted for the directory itself and one synthetic move event is
+    emitted for each descendant that moved with it. If the directory is moved
+    again before the first events are delivered, every rename still reports
+    its own source and destination paths, and the synthetic events of one
+    rename keep the descendants' relative paths inside that directory.
     """
     is_synthetic: bool = field(default=False)
 

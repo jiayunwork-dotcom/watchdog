@@ -21,6 +21,7 @@ from watchdog.events import (
     FileModifiedEvent,
     FileMovedEvent,
     FileOpenedEvent,
+    FileSystemMovedEvent,
 )
 from watchdog.utils import platform
 
@@ -492,6 +493,80 @@ def test_renaming_top_level_directory(
             assert event.src_path == p("a", "b", "c")
         elif isinstance(event, DirModifiedEvent):
             assert event.src_path == p("a2", "b")
+
+
+@pytest.mark.flaky(max_runs=5, min_passes=1, rerun_filter=rerun_filter)
+@pytest.mark.skipif(
+    platform.is_windows() or platform.is_bsd(),
+    reason="Windows|BSD create another set of events for this test",
+)
+def test_consecutive_directory_renames_report_both_moves(
+    p: P,
+    event_queue: TestEventQueue,
+    start_watching: StartWatching,
+) -> None:
+    # Rename A to B, then B to C, before the emitter processes the first move.
+    # Each rename keeps its own directory move event and its own batch of
+    # synthetic descendant moves; the first batch must not look like it moved
+    # from B, and a whole batch is delivered before the next rename's batch.
+    mkdir(p("A", "sub"), parents=True)
+    mkfile(p("A", "f1"))
+    mkfile(p("A", "sub", "f2"))
+    start_watching()
+
+    mv(p("A"), p("B"))
+    mv(p("B"), p("C"))
+
+    def collect_moves() -> list[FileSystemMovedEvent]:
+        moves: list[FileSystemMovedEvent] = []
+        deadline = time.time() + 5
+        while len(moves) < 8 and time.time() < deadline:
+            event = event_queue.get(timeout=5)[0]
+            if isinstance(event, (DirMovedEvent, FileMovedEvent)):
+                moves.append(event)
+        assert len(moves) == 8, moves
+        return moves
+
+    moves = collect_moves()
+
+    # Both directory moves are preserved with their own from/to paths.
+    assert moves[0] == DirMovedEvent(p("A"), p("B"))
+    first_split = next(i for i, event in enumerate(moves) if event == DirMovedEvent(p("B"), p("C")))
+    assert first_split == 4
+
+    first_batch, second_batch = moves[:first_split], moves[first_split:]
+    # The descendants may be delivered in any order, but they all belong to
+    # the A -> B move and keep their relative path inside the directory.
+    assert set(first_batch[1:]) == {
+        DirMovedEvent(p("A", "sub"), p("B", "sub"), is_synthetic=True),
+        FileMovedEvent(p("A", "f1"), p("B", "f1"), is_synthetic=True),
+        FileMovedEvent(p("A", "sub", "f2"), p("B", "sub", "f2"), is_synthetic=True),
+    }
+    assert all(event.is_synthetic for event in first_batch[1:])
+    assert all(event.src_path.startswith(p("A")) for event in first_batch)
+    assert all(event.dest_path.startswith(p("B")) for event in first_batch)
+
+    assert set(second_batch[1:]) == {
+        DirMovedEvent(p("B", "sub"), p("C", "sub"), is_synthetic=True),
+        FileMovedEvent(p("B", "f1"), p("C", "f1"), is_synthetic=True),
+        FileMovedEvent(p("B", "sub", "f2"), p("C", "sub", "f2"), is_synthetic=True),
+    }
+    assert all(event.is_synthetic for event in second_batch[1:])
+    assert all(event.src_path.startswith(p("B")) for event in second_batch)
+    assert all(event.dest_path.startswith(p("C")) for event in second_batch)
+
+    # Subsequent ordinary events use the final path, proving the low-level
+    # watches followed both renames.
+    touch(p("C", "sub", "f2"))
+    paths = set()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        event = event_queue.get(timeout=5)[0]
+        paths.add(event.src_path)
+        if event_queue.empty():
+            break
+    assert p("C", "sub", "f2") in paths
+    assert not any(p("A") in path or (p("B") + os.path.sep) in path for path in paths)
 
 
 @pytest.mark.skipif(platform.is_windows(), reason="Windows create another set of events for this test")

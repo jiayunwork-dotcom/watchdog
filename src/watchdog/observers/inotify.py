@@ -42,6 +42,26 @@
     This emitter implementation therefore automatically adds watches for
     sub-directories if running in recursive mode.
 
+.. ADMONITION:: About consecutive directory moves
+
+    Renaming a watched directory produces one ordinary
+    :class:`~watchdog.events.DirMovedEvent` for the directory itself, plus one
+    synthetic move event (``is_synthetic=True``) for every file or
+    sub-directory that moved along with it. When a directory is renamed twice
+    in quick succession, for example ``A`` to ``B`` and then ``B`` to ``C``,
+    each rename keeps its own pair of paths: the synthetic events of the first
+    rename report ``A`` to ``B`` and those of the second report ``B`` to
+    ``C``, even if both renames happen before the first events are read. The
+    whole synthetic batch of a rename is delivered before the next rename's
+    events, and the relative path of each descendant inside the moved
+    directory is preserved.
+
+    Entries created between two renames are reported at the path they had when
+    the operation happened and only follow later renames; entries deleted in
+    between no longer appear in later move reports. Non-recursive watches and
+    moves whose other end is outside the watched tree keep reporting plain
+    creation or deletion events, as before.
+
 .. ADMONITION:: About bounded subscriptions
 
     By default the observer only reads events and never drops or flaws any of
@@ -111,7 +131,7 @@ from watchdog.observers.api import (
     EventEmitter,
     EventQueue,
 )
-from watchdog.observers.inotify_buffer import InotifyBuffer
+from watchdog.observers.inotify_buffer import InotifyBuffer, InotifyMoveEvent
 from watchdog.observers.inotify_c import InotifyConstants
 from watchdog.observers.subscription import SubscriptionInvalidationReason
 
@@ -239,8 +259,7 @@ class InotifyEmitter(EventEmitter):
                 self.queue_event(DirModifiedEvent(os.path.dirname(src_path)))
                 self.queue_event(DirModifiedEvent(os.path.dirname(dest_path)))
                 if move_from.is_directory and self.watch.is_recursive:
-                    for sub_moved_event in generate_sub_moved_events(src_path, dest_path):
-                        self.queue_event(sub_moved_event)
+                    self._queue_sub_moved_events(event, src_path, dest_path)
                 return
 
             src_path = self._decode_path(event.src_path)
@@ -285,6 +304,37 @@ class InotifyEmitter(EventEmitter):
                 elif event.is_close_nowrite:
                     cls = FileClosedNoWriteEvent
                     self.queue_event(cls(src_path))
+
+    def _queue_sub_moved_events(
+        self,
+        event: InotifyMoveEvent,
+        src_dir_path: bytes | str,
+        dest_dir_path: bytes | str,
+    ) -> None:
+        """Queue the synthetic move events of a moved directory's descendants.
+
+        The descendant set is the one the low-level layer captured for this
+        exact move, so a second rename before delivery cannot make the first
+        move look like it started from the intermediate path. Falls back to
+        scanning the destination only when the bookkeeping is unavailable
+        (non-paired moves never reach this branch).
+        """
+        bookkeeping = event.bookkeeping
+        if bookkeeping is None:
+            for sub_moved_event in generate_sub_moved_events(src_dir_path, dest_dir_path):
+                self.queue_event(sub_moved_event)
+            return
+
+        watch_is_bytes = isinstance(self.watch.path, bytes)
+        for descendant_src, is_directory in bookkeeping.descendants:
+            relative = os.path.relpath(descendant_src, bookkeeping.src_path)
+            sub_src: bytes | str = descendant_src
+            sub_dest: bytes | str = os.path.join(event.moved_to.src_path, relative)
+            if not watch_is_bytes:
+                sub_src = os.fsdecode(descendant_src)
+                sub_dest = os.fsdecode(sub_dest)
+            cls = DirMovedEvent if is_directory else FileMovedEvent
+            self.queue_event(cls(sub_src, sub_dest, is_synthetic=True))
 
     def _decode_path(self, path: bytes | str) -> bytes | str:
         """Decode path only if unicode string was passed to this emitter."""

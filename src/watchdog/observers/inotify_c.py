@@ -9,6 +9,7 @@ import select
 import struct
 import threading
 from ctypes import c_char_p, c_int, c_uint32
+from dataclasses import dataclass, field
 from functools import reduce
 from typing import TYPE_CHECKING
 
@@ -131,6 +132,31 @@ DEFAULT_NUM_EVENTS = 2048
 DEFAULT_EVENT_BUFFER_SIZE = DEFAULT_NUM_EVENTS * (EVENT_SIZE + 16)
 
 
+@dataclass
+class MoveBookkeeping:
+    """What a paired ``IN_MOVED_FROM``/``IN_MOVED_TO`` move actually carried.
+
+    The kernel only reports the moved entry itself; the descendants of a moved
+    directory generate no events because their watches keep following them.
+    This record keeps, at the moment of the move, every descendant path and
+    whether it is a directory, so synthetic move events can be attributed to
+    this exact move even if the directory is renamed again before the events
+    are delivered.
+
+    :param src_path:
+        Source path of the moved entry.
+    :param is_directory:
+        Whether the moved entry is a directory.
+    :param descendants:
+        ``(path, is_directory)`` pairs of every descendant that moved along
+        with the entry, with their paths as they were just before the move.
+    """
+
+    src_path: bytes
+    is_directory: bool
+    descendants: list[tuple[bytes, bool]] = field(default_factory=list)
+
+
 class Inotify:
     """Linux inotify(7) API wrapper class.
 
@@ -195,7 +221,15 @@ class Inotify:
             self._add_dir_watch(path, event_mask, recursive=recursive)
         else:
             self._add_watch(path, event_mask)
-        self._moved_from_events: dict[int, InotifyEvent] = {}
+        self._moved_from_events: dict[int, MoveBookkeeping] = {}
+        # Live view, keyed by absolute path, of every entry currently inside
+        # a recursively watched tree. The value tells whether the entry is a
+        # directory. It is replayed in kernel event order so that the
+        # descendants of a moved directory are known at the time of the move,
+        # even when several renames happen before the events are read.
+        self._tree: dict[bytes, bool] = {}
+        if recursive and os.path.isdir(path):
+            self._tree = self._scan_tree(path)
 
     @property
     def event_mask(self) -> int:
@@ -232,11 +266,29 @@ class Inotify:
 
         return None
 
+    def take_move_record(self, destination_event: InotifyEvent) -> MoveBookkeeping | None:
+        """Return and forget the bookkeeping of the move paired with this
+        MOVED_TO event, or ``None`` when nothing was recorded for its cookie.
+        """
+        return self._moved_from_events.pop(destination_event.cookie, None)
+
     def remember_move_from_event(self, event: InotifyEvent) -> None:
         """Save this event as the source event for future MOVED_TO events to
-        reference.
+        reference, together with the descendants that move along with it.
         """
-        self._moved_from_events[event.cookie] = event
+        descendants: list[tuple[bytes, bool]] = []
+        if self.is_recursive and event.is_directory:
+            prefix = event.src_path + os.path.sep.encode()
+            # dict preserves insertion order: the snapshot was built by
+            # os.walk, parents before their children.
+            for descendant_path, is_directory in self._tree.items():
+                if descendant_path.startswith(prefix):
+                    descendants.append((descendant_path, is_directory))
+        self._moved_from_events[event.cookie] = MoveBookkeeping(
+            event.src_path,
+            event.is_directory,
+            descendants,
+        )
 
     def add_watch(self, path: bytes) -> None:
         """Adds a watch for the given path.
@@ -348,6 +400,7 @@ class Inotify:
                         # move whose two halves are on opposite sides of it must
                         # not be paired, and no bookkeeping crosses it.
                         self.clear_move_records()
+                        self._tree = {}
                         event_list.append(InotifyEvent(wd, mask, cookie, name, self._path))
                     continue
                 wd_path = self._path_for_wd[wd]
@@ -356,8 +409,16 @@ class Inotify:
 
                 if inotify_event.is_moved_from:
                     self.remember_move_from_event(inotify_event)
+                    if self.is_recursive:
+                        # The entry and everything below it leaves the tree at
+                        # its current path; it comes back at the MOVED_TO path.
+                        self._remove_tree_entry(inotify_event.src_path)
                 elif inotify_event.is_moved_to:
-                    move_src_path = self.source_for_move(inotify_event)
+                    # Peek only: the buffer owns move pairing and is the one
+                    # that consumes the record via take_move_record(), possibly
+                    # in a later read batch.
+                    move_record = self._moved_from_events.get(inotify_event.cookie)
+                    move_src_path = move_record.src_path if move_record is not None else None
                     if move_src_path in self._wd_for_path:
                         moved_wd = self._wd_for_path[move_src_path]
                         del self._wd_for_path[move_src_path]
@@ -370,6 +431,22 @@ class Inotify:
                                     _move_to_path = _path.replace(move_src_path, inotify_event.src_path)
                                     self._wd_for_path[_move_to_path] = moved_wd
                                     self._path_for_wd[moved_wd] = _move_to_path
+                    if self.is_recursive:
+                        if move_record is not None:
+                            # Replay the move on the live tree: the moved entry
+                            # and the exact descendants it carried get their new
+                            # paths, regardless of any rename that happened later.
+                            record_src_path = move_record.src_path
+                            self._tree[inotify_event.src_path] = move_record.is_directory
+                            for descendant_path, is_directory in move_record.descendants:
+                                new_path = descendant_path.replace(record_src_path, inotify_event.src_path)
+                                self._tree[new_path] = is_directory
+                        else:
+                            # Moved in from outside the watched tree.
+                            self._add_tree_entry(
+                                inotify_event.src_path,
+                                is_directory=inotify_event.is_directory,
+                            )
                     src_path = os.path.join(wd_path, name)
                     inotify_event = InotifyEvent(wd, mask, cookie, name, src_path)
 
@@ -381,6 +458,9 @@ class Inotify:
 
                 event_list.append(inotify_event)
 
+                if self.is_recursive and inotify_event.is_delete:
+                    self._remove_tree_entry(inotify_event.src_path)
+
                 if self.is_recursive and inotify_event.is_directory and inotify_event.is_create:
                     # TODO: When a directory from another part of the
                     # filesystem is moved into a watched directory, this
@@ -389,14 +469,63 @@ class Inotify:
                     # IN_MOVED_TO events which don't pair up with
                     # IN_MOVED_FROM events should be marked IN_CREATE
                     # instead relative to this directory.
+
+                    # Record the entry first: when events are read only after
+                    # another rename, the path may no longer exist, in which
+                    # case installing the watch fails but the entry still
+                    # existed at event time and has to stay part of the tree
+                    # (and of any move bookkeeping) with its event-time path.
+                    self._add_tree_entry(src_path, is_directory=True)
                     try:
                         self._add_watch(src_path, self._event_mask)
                     except OSError:
                         continue
 
-                    event_list.extend(_recursive_simulate(src_path))
+                    simulated_events = _recursive_simulate(src_path)
+                    for simulated_event in simulated_events:
+                        self._tree[simulated_event.src_path] = simulated_event.is_directory
+                    event_list.extend(simulated_events)
+                elif self.is_recursive and inotify_event.is_create:
+                    self._add_tree_entry(inotify_event.src_path, is_directory=False)
 
         return event_list
+
+    def _scan_tree(self, root_path: bytes) -> dict[bytes, bool]:
+        """Snapshot every entry below ``root_path`` (excluding itself).
+
+        The returned mapping is ordered parent-first and tells for each path
+        whether it is a directory. Entries that disappear while scanning are
+        ignored; later kernel events reconcile the snapshot.
+        """
+        tree: dict[bytes, bool] = {}
+        if not os.path.isdir(root_path):
+            return tree
+        for dir_path, dirnames, filenames in os.walk(root_path):
+            for dirname in dirnames:
+                full_path = os.path.join(dir_path, dirname)
+                with contextlib.suppress(OSError):
+                    if os.path.isdir(full_path):
+                        tree[full_path] = True
+            for filename in filenames:
+                full_path = os.path.join(dir_path, filename)
+                with contextlib.suppress(OSError):
+                    if os.path.lexists(full_path):
+                        tree[full_path] = False
+        tree.pop(root_path, None)
+        return tree
+
+    def _remove_tree_entry(self, path: bytes) -> None:
+        """Drop ``path`` and every descendant still recorded below it."""
+        self._tree.pop(path, None)
+        prefix = path + os.path.sep.encode()
+        for descendant_path in [entry for entry in self._tree if entry.startswith(prefix)]:
+            del self._tree[descendant_path]
+
+    def _add_tree_entry(self, path: bytes, *, is_directory: bool) -> None:
+        """Record ``path`` and, for a directory, its current descendants."""
+        self._tree[path] = is_directory
+        if is_directory:
+            self._tree.update(self._scan_tree(path))
 
     def _close_resources(self) -> None:
         os.close(self._inotify_fd)
